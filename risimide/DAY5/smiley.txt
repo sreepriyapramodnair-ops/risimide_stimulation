@@ -1,0 +1,317 @@
+#include "halo.h"
+#include <math.h>
+
+#define printf sim_printf
+extern int sim_printf(const char *fmt, ...);
+
+/* GPIO registers */
+#define GPIO0_DIR 0x40000000
+#define GPIO0_IN 0x40000004
+#define GPIO0_OUT 0x40000008
+
+#define GPIO1_DIR 0x40000400
+#define GPIO1_IN 0x40000404
+#define GPIO1_OUT 0x40000408
+
+/* X-axis pins */
+#define X_ENABLE (1 << 0)
+#define X_DIR (1 << 1)
+#define X_STEP (1 << 2)
+#define X_HOME (1 << 3)
+#define X_END (1 << 4)
+
+/* Z-axis pins */
+#define Z_ENABLE (1 << 2)
+#define Z_DIR (1 << 3)
+#define Z_STEP (1 << 4)
+#define Z_HOME (1 << 5)
+#define Z_END (1 << 6)
+
+/* Workspace & smiley dimensions (in cm) */
+#define X_BOUNDARY 8.5f
+#define Z_BOUNDARY 6.5f
+
+#define CENTER_X 4.25f
+#define CENTER_Z 3.25f
+
+#define HEAD_RADIUS 2.80f
+#define EYE_RADIUS 0.35f
+#define LEFT_EYE_X 3.25f
+#define RIGHT_EYE_X 5.25f
+#define EYE_Z 4.15f
+
+#define SMILE_RADIUS 1.65f
+#define SMILE_START_DEG 210.0f
+#define SMILE_END_DEG 330.0f
+
+#define STEPS_PER_CM 100
+#define MAX_STEPS 20000
+
+#define PI 3.14159265f
+#define CIRCLE_POINTS 360
+#define EYE_POINTS 72
+#define SMILE_POINTS 120
+
+void delay(void)
+{
+    volatile int i;
+    for (i = 0; i < 100; i++);
+}
+
+/* One X-axis step */
+void step_x(int direction)
+{
+    WRITE_REGISTER(GPIO0_OUT, X_ENABLE | direction);
+    delay();
+
+    WRITE_REGISTER(GPIO0_OUT,
+                   X_ENABLE | direction | X_STEP);
+    delay();
+
+    WRITE_REGISTER(GPIO0_OUT, X_ENABLE | direction);
+    delay();
+}
+
+/* One Z-axis step */
+void step_z(int direction)
+{
+    WRITE_REGISTER(GPIO1_OUT, Z_ENABLE | direction);
+    delay();
+
+    WRITE_REGISTER(GPIO1_OUT,
+                   Z_ENABLE | direction | Z_STEP);
+    delay();
+
+    WRITE_REGISTER(GPIO1_OUT, Z_ENABLE | direction);
+    delay();
+}
+
+/* Move X axis to HOME */
+int home_x(void)
+{
+    int count = 0;
+
+    while (!(READ_REGISTER(GPIO0_IN) & X_HOME))
+    {
+        if (count >= MAX_STEPS)
+            return 0;
+
+        step_x(0);
+        count++;
+    }
+
+    return 1;
+}
+
+/* Move Z axis to HOME */
+int home_z(void)
+{
+    int count = 0;
+
+    while (!(READ_REGISTER(GPIO1_IN) & Z_HOME))
+    {
+        if (count >= MAX_STEPS)
+            return 0;
+
+        step_z(0);
+        count++;
+    }
+
+    return 1;
+}
+
+/* Move X by a required number of steps */
+int move_x(int steps)
+{
+    int direction;
+    int count = 0;
+    int total = (steps >= 0) ? steps : -steps;
+
+    direction = (steps >= 0) ? X_DIR : 0;
+
+    while (count < total)
+    {
+        if (steps >= 0 &&
+            (READ_REGISTER(GPIO0_IN) & X_END))
+            break;
+
+        if (steps < 0 &&
+            (READ_REGISTER(GPIO0_IN) & X_HOME))
+            break;
+
+        step_x(direction);
+        count++;
+    }
+
+    return (steps >= 0) ? count : -count;
+}
+
+/* Move Z by a required number of steps */
+int move_z(int steps)
+{
+    int direction;
+    int count = 0;
+    int total = (steps >= 0) ? steps : -steps;
+
+    direction = (steps >= 0) ? Z_DIR : 0;
+
+    while (count < total)
+    {
+        if (steps >= 0 &&
+            (READ_REGISTER(GPIO1_IN) & Z_END))
+            break;
+
+        if (steps < 0 &&
+            (READ_REGISTER(GPIO1_IN) & Z_HOME))
+            break;
+
+        step_z(direction);
+        count++;
+    }
+
+    return (steps >= 0) ? count : -count;
+}
+
+/* Convert centimetres into motor steps */
+int cm_to_steps(float cm)
+{
+    return (int)(cm * STEPS_PER_CM + 0.5f);
+}
+
+/* Move to an absolute (x_cm, z_cm) position and update current step coordinates */
+int move_to_cm(float x_cm, float z_cm, int *current_x, int *current_z)
+{
+    int target_x = cm_to_steps(x_cm);
+    int target_z = cm_to_steps(z_cm);
+    int dx = target_x - *current_x;
+    int dz = target_z - *current_z;
+
+    if (dx != 0)
+    {
+        int moved_x = move_x(dx);
+        *current_x += moved_x;
+        if (moved_x != dx)
+        {
+            printf("X limit reached during move. Stopping.\n");
+            return 0;
+        }
+    }
+
+    if (dz != 0)
+    {
+        int moved_z = move_z(dz);
+        *current_z += moved_z;
+        if (moved_z != dz)
+        {
+            printf("Z limit reached during move. Stopping.\n");
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+/* Draw an arc from start_deg to end_deg around (cx, cz) */
+int draw_arc(float cx, float cz, float radius,
+             float start_deg, float end_deg, int points,
+             int *current_x, int *current_z)
+{
+    int i;
+    float start_rad = start_deg * (PI / 180.0f);
+    float end_rad = end_deg * (PI / 180.0f);
+
+    float start_x = cx + radius * cosf(start_rad);
+    float start_z = cz + radius * sinf(start_rad);
+
+    if (!move_to_cm(start_x, start_z, current_x, current_z))
+        return 0;
+
+    for (i = 1; i <= points; i++)
+    {
+        float t = (float)i / (float)points;
+        float angle = start_rad + t * (end_rad - start_rad);
+        float x_cm = cx + radius * cosf(angle);
+        float z_cm = cz + radius * sinf(angle);
+
+        if (!move_to_cm(x_cm, z_cm, current_x, current_z))
+            return 0;
+    }
+
+    return 1;
+}
+
+/* Main function */
+void fw_main(void)
+{
+    int current_x = 0;
+    int current_z = 0;
+
+    /* Configure GPIO pins */
+    WRITE_REGISTER(GPIO0_DIR, 0x07);
+    WRITE_REGISTER(GPIO1_DIR, 0x1C);
+
+    /* Enable motors */
+    WRITE_REGISTER(GPIO0_OUT, X_ENABLE);
+    WRITE_REGISTER(GPIO1_OUT, Z_ENABLE);
+
+    printf("SMILEY PLOTTING STARTED\n");
+
+    /* Step 1: Find HOME position */
+    printf("Finding HOME position\n");
+
+    if (!home_x())
+    {
+        printf("X HOME sensor not detected\n");
+        return;
+    }
+
+    if (!home_z())
+    {
+        printf("Z HOME sensor not detected\n");
+        return;
+    }
+
+    printf("HOME position reached\n");
+
+    /* Step 2: Draw head outline */
+    printf("Drawing head\n");
+    if (!draw_arc(CENTER_X, CENTER_Z, HEAD_RADIUS,
+                  0.0f, 360.0f, CIRCLE_POINTS,
+                  &current_x, &current_z))
+    {
+        return;
+    }
+
+    /* Step 3: Draw left eye */
+    printf("Drawing left eye\n");
+    if (!draw_arc(LEFT_EYE_X, EYE_Z, EYE_RADIUS,
+                  0.0f, 360.0f, EYE_POINTS,
+                  &current_x, &current_z))
+    {
+        return;
+    }
+
+    /* Step 4: Draw right eye */
+    printf("Drawing right eye\n");
+    if (!draw_arc(RIGHT_EYE_X, EYE_Z, EYE_RADIUS,
+                  0.0f, 360.0f, EYE_POINTS,
+                  &current_x, &current_z))
+    {
+        return;
+    }
+
+    /* Step 5: Draw smile arc */
+    printf("Drawing smile\n");
+    if (!draw_arc(CENTER_X, CENTER_Z, SMILE_RADIUS,
+                  SMILE_START_DEG, SMILE_END_DEG, SMILE_POINTS,
+                  &current_x, &current_z))
+    {
+        return;
+    }
+
+    printf("SMILEY COMPLETED\n");
+
+    /* Disable motors */
+    WRITE_REGISTER(GPIO0_OUT, 0);
+    WRITE_REGISTER(GPIO1_OUT, 0);
+}
